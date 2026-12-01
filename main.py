@@ -366,3 +366,75 @@ def coach_audio(file: UploadFile = File(...)):
             mime_type="audio/wav",
         ),
     ])
+
+
+# ==========================================
+# SEGURIDAD DE GYMGUIDE AI
+# ==========================================
+
+import secrets
+import time
+from collections import deque
+
+from fastapi import Request
+from fastapi.responses import JSONResponse
+
+
+ACCESS_TOKEN = os.getenv("GYMGUIDE_ACCESS_TOKEN")
+
+if not ACCESS_TOKEN:
+    raise RuntimeError(
+        "Falta configurar GYMGUIDE_ACCESS_TOKEN"
+    )
+
+MAX_REQUESTS = 10
+TIME_WINDOW = 60
+
+request_history = deque()
+
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+
+    if request.url.path.startswith("/api/"):
+
+        provided_token = request.headers.get(
+            "X-API-Key", ""
+        )
+
+        if not secrets.compare_digest(
+            provided_token.encode("utf-8"),
+            ACCESS_TOKEN.encode("utf-8"),
+        ):
+
+            return JSONResponse(
+                status_code=401,
+                content={
+                    "detail": "Acceso no autorizado."
+                },
+            )
+
+        now = time.monotonic()
+
+        while (
+            request_history
+            and now - request_history[0] >= TIME_WINDOW
+        ):
+            request_history.popleft()
+
+        if len(request_history) >= MAX_REQUESTS:
+
+            return JSONResponse(
+                status_code=429,
+                headers={"Retry-After": "60"},
+                content={
+                    "detail": (
+                        "Demasiadas consultas. "
+                        "Intenta nuevamente en un minuto."
+                    )
+                },
+            )
+
+        request_history.append(now)
+
+    return await call_next(request)
