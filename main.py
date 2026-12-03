@@ -3,6 +3,8 @@ import io
 import wave
 import httpx
 import time
+import logging
+import random
 from collections import deque
 from pathlib import Path
 
@@ -13,25 +15,26 @@ from google import genai
 from google.genai import types, errors
 from pydantic import BaseModel, ValidationError
 
-# Configuración
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env', override=False)
 API_KEY = os.getenv('GEMINI_API_KEY')
-MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-lite')
+MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.5-flash-lite').strip()
+FALLBACK_MODEL = os.getenv('GEMINI_FALLBACK_MODEL', 'gemini-3.1-flash-lite').strip()
 SUPABASE_URL = os.getenv('SUPABASE_URL', '').rstrip('/')
 SUPABASE_KEY = os.getenv('SUPABASE_KEY', '')
-
 if not API_KEY:
     raise ValueError('No se encontró la API Key de Gemini.')
 if not SUPABASE_URL.startswith('https://') or not SUPABASE_KEY:
     raise RuntimeError('Falta configurar SUPABASE_URL o SUPABASE_KEY')
+if not MODEL:
+    raise RuntimeError('GEMINI_MODEL está vacío')
 
-client = genai.Client(api_key=API_KEY)
+logger = logging.getLogger('uvicorn.error')
+client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(
+    timeout=30000, retry_options=types.HttpRetryOptions(attempts=1)))
 app = FastAPI(title='GymGuide AI API',
-              description='Backend del asistente inteligente de gimnasio',
-              version='1.0.0')
+              description='Backend del asistente inteligente de gimnasio', version='1.0.0')
 
-# Seguridad: límite global por proceso, para la demostración universitaria.
 MAX_REQUESTS = 10
 TIME_WINDOW = 60
 request_history = deque()
@@ -67,6 +70,46 @@ async def protect_api(request: Request, call_next):
         request_history.append(now)
     return await call_next(request)
 
+# Reintentos centralizados: dos intentos principales y uno de respaldo.
+# No repetir errores de cuota, autenticación o peticiones inválidas.
+def generate_with_fallback(contents, schema, temperature):
+    attempts = [MODEL, MODEL]
+    if FALLBACK_MODEL and FALLBACK_MODEL != MODEL:
+        attempts.append(FALLBACK_MODEL)
+    last_code = 503
+    for index, model in enumerate(attempts):
+        if index:
+            time.sleep(2 ** index + random.uniform(0, 0.5))
+        try:
+            response = client.models.generate_content(
+                model=model, contents=contents,
+                config=types.GenerateContentConfig(
+                    response_mime_type='application/json',
+                    response_schema=schema, temperature=temperature))
+            if not response.text:
+                raise HTTPException(status_code=502, detail='La IA no devolvió información.')
+            result = schema.model_validate_json(response.text)
+            logger.info('Gemini: modelo=%s intento=%s resultado=ok', model, index + 1)
+            return result
+        except errors.APIError as error:
+            last_code = error.code
+            logger.warning('Gemini: modelo=%s intento=%s codigo=%s', model, index + 1, last_code)
+            if last_code == 429:
+                raise HTTPException(status_code=429, detail='Se alcanzó el límite de consultas de la IA.') from None
+            if last_code not in (500, 502, 503, 504):
+                raise HTTPException(status_code=502, detail='No fue posible consultar Gemini.') from None
+        except httpx.TimeoutException:
+            last_code = 504
+            logger.warning('Gemini: modelo=%s intento=%s timeout', model, index + 1)
+        except httpx.TransportError:
+            last_code = 503
+            logger.warning('Gemini: modelo=%s intento=%s error de transporte', model, index + 1)
+        except ValidationError:
+            raise HTTPException(status_code=502, detail='La IA devolvió información no válida.') from None
+    if last_code == 504:
+        raise HTTPException(status_code=504, detail='La IA tardó demasiado. Intenta nuevamente.')
+    raise HTTPException(status_code=503, detail='La IA no está disponible temporalmente. Intenta nuevamente.')
+
 class Exercise(BaseModel):
     nombre: str
     descripcion: str
@@ -91,7 +134,7 @@ def root():
 
 @app.get('/health')
 def health():
-    return {'status': 'ok', 'model': MODEL}
+    return {'status': 'ok', 'model': MODEL, 'fallback_model': FALLBACK_MODEL}
 
 @app.post('/api/v1/scan', response_model=ScanResult)
 def scan_machine(file: UploadFile = File(...)):
@@ -123,23 +166,9 @@ def scan_machine(file: UploadFile = File(...)):
     - solicita una fotografía más clara;
     - deja vacíos los datos que no puedas determinar.
     '''
-    try:
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=[types.Part.from_bytes(data=image_data, mime_type=file.content_type), prompt],
-            config=types.GenerateContentConfig(response_mime_type='application/json',
-                                               response_schema=ScanResult, temperature=0.3))
-        if not response.text:
-            raise HTTPException(status_code=502, detail='La IA no devolvió información.')
-        return ScanResult.model_validate_json(response.text)
-    except errors.APIError as error:
-        if error.code == 503:
-            raise HTTPException(status_code=503, detail='La IA está saturada. Intenta nuevamente.')
-        if error.code == 429:
-            raise HTTPException(status_code=429, detail='Se alcanzó el límite de solicitudes.')
-        raise HTTPException(status_code=502, detail='No fue posible consultar Gemini.')
-    except ValidationError:
-        raise HTTPException(status_code=502, detail='La IA devolvió información no válida.')
+    return generate_with_fallback(
+        [types.Part.from_bytes(data=image_data, mime_type=file.content_type), prompt],
+        ScanResult, 0.3)
 
 class CoachQuestion(BaseModel):
     pregunta: str
@@ -169,22 +198,7 @@ Devuelve la pregunta y la respuesta en el formato solicitado.
 '''
 
 def generate_coach_response(contents):
-    try:
-        response = client.models.generate_content(
-            model=MODEL, contents=contents,
-            config=types.GenerateContentConfig(response_mime_type='application/json',
-                                               response_schema=CoachResponse, temperature=0.4))
-        if not response.text:
-            raise HTTPException(status_code=502, detail='La IA no devolvió una respuesta.')
-        return CoachResponse.model_validate_json(response.text)
-    except errors.APIError as error:
-        if error.code == 503:
-            raise HTTPException(status_code=503, detail='La IA está ocupada. Intenta nuevamente.')
-        if error.code == 429:
-            raise HTTPException(status_code=429, detail='Se alcanzó el límite de consultas.')
-        raise HTTPException(status_code=502, detail='No fue posible consultar Gemini.')
-    except ValidationError:
-        raise HTTPException(status_code=502, detail='La respuesta de la IA no es válida.')
+    return generate_with_fallback(contents, CoachResponse, 0.4)
 
 @app.post('/api/v1/coach/text', response_model=CoachResponse)
 def coach_text(data: CoachQuestion):
