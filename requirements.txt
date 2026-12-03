@@ -1,6 +1,7 @@
 fastapi
 uvicorn
 google-genai
-python-dotenv
+python-dotenv  
 python-multipart
 pydantic
+httpx

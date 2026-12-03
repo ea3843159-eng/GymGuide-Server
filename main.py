@@ -1,7 +1,7 @@
 import os
 import io
 import wave
-import secrets
+import httpx
 import time
 from collections import deque
 from pathlib import Path
@@ -18,12 +18,13 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / '.env', override=False)
 API_KEY = os.getenv('GEMINI_API_KEY')
 MODEL = os.getenv('GEMINI_MODEL', 'gemini-3.1-flash-lite')
-ACCESS_TOKEN = os.getenv('GYMGUIDE_ACCESS_TOKEN')
+SUPABASE_URL = os.getenv('SUPABASE_URL', '').rstrip('/')
+SUPABASE_KEY = os.getenv('SUPABASE_KEY', '')
 
 if not API_KEY:
     raise ValueError('No se encontró la API Key de Gemini.')
-if not ACCESS_TOKEN:
-    raise RuntimeError('Falta configurar GYMGUIDE_ACCESS_TOKEN')
+if not SUPABASE_URL.startswith('https://') or not SUPABASE_KEY:
+    raise RuntimeError('Falta configurar SUPABASE_URL o SUPABASE_KEY')
 
 client = genai.Client(api_key=API_KEY)
 app = FastAPI(title='GymGuide AI API',
@@ -38,11 +39,25 @@ request_history = deque()
 @app.middleware('http')
 async def protect_api(request: Request, call_next):
     if request.url.path.startswith('/api/'):
-        provided_token = request.headers.get('X-API-Key', '')
-        if not secrets.compare_digest(provided_token.encode('utf-8'),
-                                      ACCESS_TOKEN.encode('utf-8')):
-            return JSONResponse(status_code=401,
-                                content={'detail': 'Acceso no autorizado.'})
+        authorization = request.headers.get('Authorization', '')
+        scheme, _, token = authorization.partition(' ')
+        if scheme.lower() != 'bearer' or not token.strip():
+            return JSONResponse(status_code=401, content={'detail': 'Debes iniciar sesión.'})
+        try:
+            async with httpx.AsyncClient(timeout=12.0) as auth_client:
+                result = await auth_client.get(
+                    f'{SUPABASE_URL}/auth/v1/user',
+                    headers={'apikey': SUPABASE_KEY, 'Authorization': f'Bearer {token}'},
+                )
+            if result.status_code in (401, 403):
+                return JSONResponse(status_code=401, content={'detail': 'Sesión inválida o vencida.'})
+            result.raise_for_status()
+            user = result.json()
+            if not user.get('id') or user.get('is_anonymous'):
+                return JSONResponse(status_code=401, content={'detail': 'Usuario no autorizado.'})
+            request.state.user_id = user['id']
+        except (httpx.HTTPError, ValueError):
+            return JSONResponse(status_code=503, content={'detail': 'No se pudo validar la sesión con Supabase.'})
         now = time.monotonic()
         while request_history and now - request_history[0] >= TIME_WINDOW:
             request_history.popleft()
